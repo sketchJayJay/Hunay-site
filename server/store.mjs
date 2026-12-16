@@ -3,10 +3,10 @@ import { defaults,seedProducts,seedTemplates } from './catalog.mjs';
 export const database=()=>env.DB;
 export async function admin(){return requestContext.getStore()?.isAdmin===true;}
 export async function getSettings(){const r=await database().prepare('SELECT data FROM settings WHERE id=?').bind('store').first();return r?{...defaults,...JSON.parse(r.data)}:defaults;}
-export async function getProducts(){
- const r=await database().prepare('SELECT id,data,stock,active FROM products WHERE active=1 ORDER BY rowid').all();
+export async function getProducts(includeInventory=false){
+ const r=await database().prepare('SELECT id,data,stock,active,stock_revision,unassigned_stock FROM products WHERE active=1 ORDER BY rowid').all();
  const variants=await database().prepare('SELECT * FROM product_variants WHERE active=1 ORDER BY rowid').all();
- return r.results.map(x=>({...JSON.parse(x.data),id:x.id,stock:x.stock,active:x.active,variants:variants.results.filter(v=>v.product_id===x.id).map(v=>({...JSON.parse(v.data),id:v.id,stock:v.stock}))}));
+ return r.results.map(x=>({...JSON.parse(x.data),id:x.id,stock:x.stock,active:x.active,...(includeInventory?{stockRevision:x.stock_revision,unassignedStock:x.unassigned_stock}:{}),variants:variants.results.filter(v=>v.product_id===x.id).map(v=>({...JSON.parse(v.data),id:v.id,stock:v.stock}))}));
 }
 export async function getTemplates(){const r=await database().prepare('SELECT id,data FROM design_templates WHERE active=1 ORDER BY rowid').all();return r.results.map(x=>({...JSON.parse(x.data),id:x.id}));}
 export async function bootstrap(){

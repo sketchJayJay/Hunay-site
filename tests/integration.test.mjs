@@ -29,6 +29,59 @@ test('Pacote Coolify: autenticação, arquivos, estoque e persistência',async t
  const tinyPng='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jx1sAAAAASUVORK5CYII=';
  const orderFor=(items)=>request('/api/orders',{method:'POST',body:{id:crypto.randomUUID(),name:'Cliente das cores',phone:'32999990000',shippingId:'pickup',items}});
  const colorItem=(variantId='rose')=>({productId:'colors-test',variantId,qty:1,mode:'shop',request:{name:'Maria',brief:'Flores delicadas em volta do nome',reference:tinyPng}});
+ await t.test('Cadastro por cor usa o menor preço e aceita o preço geral em branco',async()=>{
+  const create=async(variants)=>request('/api/admin/products',{method:'POST',body:{
+   ...product,id:'',name:'Agenda por cor',price:0,hasVariants:true,variants
+  }});
+  const color={id:'verde',name:'Verde azulado',color:'#004e68',price:7990,stock:5};
+  const result=await create([color,{...color,id:'rosa',name:'Rosa',price:8990,stock:2}]);
+  assert.equal(result.status,200);
+  const saved=result.d.product;
+  assert.ok(saved.id);assert.equal(saved.price,7990);assert.equal(saved.stock,7);
+  assert.equal((await create([{...color,price:0}])).status,400);
+  assert.equal((await create([])).status,400);
+  const edit=await request('/api/admin/products',{method:'POST',body:{...saved,name:'Agenda revisada',expectedStockRevision:saved.stockRevision}});
+  assert.equal(edit.status,200);assert.equal(edit.d.product.id,saved.id);
+ });
+ await t.test('Edição com pedidos reservados preserva a baixa e distribui devoluções uma única vez',async()=>{
+  const id='agenda-reservada',green={id:'verde',name:'Verde azulado',color:'#004e68',price:7990,stock:5};
+  const post=body=>request('/api/admin/products',{method:'POST',body});
+  const read=async(authenticated=true)=>(await request('/api/store',{authenticated})).d.products.find(p=>p.id===id);
+  const save=async(p,changes)=>post({...p,expectedStockRevision:p.stockRevision,...changes});
+  const change=(order,status,paid)=>request('/api/admin/orders/'+order.d.id,{method:'PATCH',body:{status,paid}});
+  const reserve=async(variantId,qty)=>{
+   const o=await orderFor([{productId:id,variantId,qty}]);assert.equal(o.status,201);
+   assert.equal((await change(o,'arte',o.d.total)).status,200);return o;
+  };
+  let p=(await post({...product,id,price:7990,stock:7,hasVariants:false,variants:[]})).d.product;
+  const old=await reserve('',2);
+  assert.equal((await save(p,{name:'Cadastro desatualizado'})).status,400);
+  p=await read();assert.equal(p.stock,5);
+  const colors={hasVariants:true,variants:[green,{...green,id:'rosa',name:'Rosa',stock:3}]};
+  assert.equal((await save(p,colors)).status,200);
+  assert.equal((await change(old,'producao',old.d.total)).status,200);
+  assert.equal((await read()).stock,8);
+  assert.equal((await change(old,'cancelado',old.d.total)).status,200);
+  assert.equal((await change(old,'cancelado',old.d.total)).status,400);
+  const historical=(await request('/api/orders/'+old.d.id)).d;
+  assert.equal(historical.items[0].variantId,'');assert.equal(historical.total,15980);
+  p=await read();assert.equal(p.unassignedStock,2);assert.equal(p.stock,8);
+  assert.equal((await read(false)).unassignedStock,undefined);
+  assert.equal((await save(p,{returnAllocations:{verde:1,rosa:2}})).status,400);
+  assert.equal((await read()).unassignedStock,2);
+  assert.equal((await save(p,{returnAllocations:{verde:1,rosa:1}})).status,200);
+  assert.equal((await save(p,{returnAllocations:{verde:1,rosa:1}})).status,400);
+  p=await read();assert.deepEqual(p.variants.map(v=>v.stock),[6,4]);
+  assert.equal(p.stock,10);assert.equal(p.unassignedStock,0);
+  const retired=await reserve('rosa',1),general=await reserve('verde',2);
+  p=await read();assert.equal((await save(p,{variants:p.variants.filter(v=>v.id==='verde')})).status,200);
+  assert.equal((await change(retired,'cancelado',retired.d.total)).status,200);
+  p=await read();assert.equal(p.stock,4);assert.equal(p.unassignedStock,1);
+  assert.equal((await save(p,{hasVariants:false})).status,200);
+  p=await read();assert.equal(p.stock,5);assert.equal(p.unassignedStock,0);
+  assert.equal((await change(general,'cancelado',general.d.total)).status,200);
+  p=await read();assert.equal(p.stock,7);assert.equal(p.unassignedStock,0);
+ });
  await t.test('Cores têm preço, foto e estoque próprios; orçamento aguarda WhatsApp',async()=>{
   colored={...product,id:'colors-test',name:'Garrafa 600 ml de teste',hasVariants:true,stock:99999,variants:[{id:'rose',name:'Rosé',color:'#d5a598',image:product.image,price:4000,stock:2},{id:'preta',name:'Preta',color:'#242823',image:'/images/tumbler.webp',price:5500,stock:1}]};
   const saved=await request('/api/admin/products',{method:'POST',body:colored});assert.equal(saved.status,200);assert.equal(saved.d.product.stock,3);

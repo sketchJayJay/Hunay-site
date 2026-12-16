@@ -5,17 +5,34 @@ import {int,str} from './store.mjs';
 export function transaction(fn){sqlite.exec('BEGIN IMMEDIATE');try{const result=fn();sqlite.exec('COMMIT');return result;}catch(e){sqlite.exec('ROLLBACK');throw e;}}
 function syncStock(productId){sqlite.prepare('UPDATE products SET stock=(SELECT COALESCE(SUM(stock),0) FROM product_variants WHERE product_id=? AND active=1) WHERE id=?').run(productId,productId);}
 
-export function writeProduct(p){return transaction(()=>{
- const old=sqlite.prepare('SELECT data FROM products WHERE id=?').get(p.id);
- if(old&&!!JSON.parse(old.data).hasVariants!==!!p.hasVariants){
-  const reserved=sqlite.prepare('SELECT items FROM orders WHERE reserved=1 AND status!=?').all('cancelado');
-  if(reserved.some(o=>JSON.parse(o.items).some(i=>i.productId===p.id)))throw new Error('Este produto tem unidades reservadas. Mantenha o tipo de estoque ou cadastre um novo produto para as cores.');
+export function writeProduct(p, expectedRevision, allocations = {}){return transaction(()=>{
+ const old=sqlite.prepare('SELECT stock_revision,unassigned_stock FROM products WHERE id=?').get(p.id);
+ if(expectedRevision===null && old)throw new Error('Este cadastro já foi salvo. Feche o formulário para ver o produto no catálogo.');
+ if(expectedRevision!=null && expectedRevision!==old?.stock_revision){
+  throw new Error('O produto ou o estoque mudou durante a edição. Feche e abra o produto novamente para conferir os dados atualizados.');
  }
- sqlite.prepare('INSERT INTO products(id,data,stock,active) VALUES(?,?,?,1) ON CONFLICT(id) DO UPDATE SET data=excluded.data,stock=excluded.stock,active=1').run(p.id,JSON.stringify(p),p.stock);
+ let unassigned=old?.unassigned_stock??0;
+ if(!allocations || typeof allocations!=='object' || Array.isArray(allocations))throw new Error('Distribuição de devoluções inválida.');
+ for(const [id,amount] of Object.entries(allocations)){
+  const variant=p.variants.find(v=>v.id===id);
+  if(expectedRevision==null || !variant || !Number.isSafeInteger(amount) || amount<0 || amount>unassigned || variant.stock+amount>99999){
+   throw new Error('Confira a quantidade de devoluções a distribuir entre as cores.');
+  }
+  variant.stock+=amount;
+  p.stock+=amount;
+  unassigned-=amount;
+ }
+ if(!p.hasVariants){
+  p.stock+=unassigned;
+  unassigned=0;
+ }
+ sqlite.prepare(`INSERT INTO products(id,data,stock,active,unassigned_stock) VALUES(?,?,?,1,?)
+  ON CONFLICT(id) DO UPDATE SET data=excluded.data,stock=excluded.stock,active=1,unassigned_stock=excluded.unassigned_stock`)
+  .run(p.id,JSON.stringify(p),p.stock,unassigned);
  sqlite.prepare('UPDATE product_variants SET active=0 WHERE product_id=?').run(p.id);
  for(const v of p.variants)sqlite.prepare('INSERT INTO product_variants(product_id,id,data,stock,active) VALUES(?,?,?,?,1) ON CONFLICT(product_id,id) DO UPDATE SET data=excluded.data,stock=excluded.stock,active=1').run(p.id,v.id,JSON.stringify(v),v.stock);
- if(p.hasVariants)syncStock(p.id);
- return p;
+ const {stock_revision}=sqlite.prepare('SELECT stock_revision FROM products WHERE id=?').get(p.id);
+ return {...p,stockRevision:stock_revision,unassignedStock:unassigned};
 });}
 
 // Read the order and change both the stock and order in one synchronous transaction.
@@ -47,9 +64,14 @@ export function updateOrderInTransaction(orderId,b){
    if(!product)throw new Error('Produto do pedido não encontrado.');
    const p=JSON.parse(product.data),direction=reserving?-1:1;
    if(reserving&&(!product.active||!!p.hasVariants!==!!i.variantId))throw new Error('O produto ou suas opções mudaram. Atualize o orçamento com a loja.');
-   if(i.variantId){
-    const v=sqlite.prepare('SELECT stock,active FROM product_variants WHERE product_id=? AND id=?').get(i.productId,i.variantId);
-    if(!v||(reserving&&(!v.active||v.stock<i.qty)))throw new Error('Estoque insuficiente para reservar a cor '+(i.variantName||'selecionada')+'. Atualize o orçamento ou reponha o estoque.');
+   if(p.hasVariants){
+    const v=sqlite.prepare('SELECT stock FROM product_variants WHERE product_id=? AND id=? AND active=1').get(i.productId,i.variantId||'');
+    if(!reserving && !v){
+     // The order predates colors or its color was removed. The store assigns the returned units.
+     sqlite.prepare('UPDATE products SET unassigned_stock=unassigned_stock+? WHERE id=?').run(i.qty,i.productId);
+     continue;
+    }
+    if(!v || (reserving && v.stock<i.qty))throw new Error('Estoque insuficiente para reservar a cor '+(i.variantName||'selecionada')+'. Atualize o orçamento ou reponha o estoque.');
     sqlite.prepare('UPDATE product_variants SET stock=stock+? WHERE product_id=? AND id=?').run(direction*i.qty,i.productId,i.variantId);
     touched.add(i.productId);
    }else{

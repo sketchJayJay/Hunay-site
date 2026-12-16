@@ -35,7 +35,7 @@ async function route(req        ,parts         ){
  const url=new URL(req.url);const path=parts.join('/'); const method=req.method;
  if(method!=='GET'&&req.headers.get('origin')&&req.headers.get('origin')!==url.origin)return fail('Origem da solicitação inválida.',403);
  if(method!=='GET'&&Number(req.headers.get('content-length')||0)>9000000)return fail('Pedido muito grande. Reduza as imagens.',413);
- if(path==='store'&&method==='GET'){await bootstrap();const [products,templates,settings,isAdmin]=await Promise.all([getProducts(),getTemplates(),getSettings(),admin()]);return json({products,templates,settings,isAdmin,shippingConnected:!!env.MELHOR_ENVIO_TOKEN});}
+ if(path==='store'&&method==='GET'){await bootstrap();const isAdmin=await admin();const [products,templates,settings]=await Promise.all([getProducts(isAdmin),getTemplates(),getSettings()]);return json({products,templates,settings,isAdmin,shippingConnected:!!env.MELHOR_ENVIO_TOKEN});}
  if(path==='shipping'&&method==='POST'){return json(await shipping(await req.json()));}
  if(path==='orders'&&method==='POST'){
   await bootstrap();const b    =await req.json();if(JSON.stringify(b).length>9000000)return fail('Pedido muito grande.',413);
@@ -99,17 +99,18 @@ async function route(req        ,parts         ){
    const data=await req.formData();const f=data.get('file');if(!(f instanceof File)||!['image/png','image/jpeg','image/webp'].includes(f.type)||f.size>2500000)return fail('Envie PNG, JPG ou WebP de até 2,5 MB.');const key=crypto.randomUUID()+'.'+(f.type==='image/jpeg'?'jpg':f.type.split('/')[1]);await env.BUCKET?.put('products/'+key,await f.arrayBuffer(),{httpMetadata:{contentType:f.type}});return json({url:'/api/product-image/'+key});
   }
   if(path==='admin/products'&&method==='POST'){
-   const b=await req.json();const id=str(b.id,100)||crypto.randomUUID();if(!/^[a-z0-9-]+$/i.test(id))return fail('Identificador inválido.');const name=str(b.name,100);if(name.length<3||!categories.includes(b.category)||b.category==='Todos')return fail('Informe nome e categoria.');const price=int(b.price,1),image=str(b.image,200);if(!safeImage(image))return fail('Use uma imagem enviada ao catálogo.');
+   const b=await req.json();const id=str(b.id,100)||crypto.randomUUID();if(!/^[a-z0-9-]+$/i.test(id))return fail('Identificador inválido.');const name=str(b.name,100);if(name.length<3||!categories.includes(b.category)||b.category==='Todos')return fail('Informe nome e categoria.');const image=str(b.image,200);if(!safeImage(image))return fail('Use uma imagem enviada ao catálogo.');
    const hasVariants=!!b.hasVariants,variants=[];
    if(hasVariants){
     if(!Array.isArray(b.variants)||!b.variants.length||b.variants.length>30)return fail('Cadastre de 1 a 30 cores do produto.');
     for(const raw of b.variants){const vid=str(raw.id,100)||crypto.randomUUID(),name=str(raw.name,60),photo=str(raw.image,200)||image;if(!/^[a-z0-9-]+$/i.test(vid)||variants.some(v=>v.id===vid)||!name)return fail('Informe cores com identificadores únicos e nome.');if(!safeImage(photo))return fail('Use uma foto enviada para cada cor.');variants.push({id:vid,name,color:/^#[0-9a-f]{6}$/i.test(raw.color)?raw.color:'#d5a598',image:photo,price:int(raw.price,1),stock:int(raw.stock,0,99999)});}
    }
-   const stock=hasVariants?variants.reduce((s,v)=>s+v.stock,0):int(b.stock,0,99999);
-   const p={id,name,price:hasVariants?Math.min(...variants.map(v=>v.price)):price,stock,image,category:b.category,description:str(b.description,1500),badge:str(b.badge,40),color:/^#[0-9a-f]{6}$/i.test(b.color)?b.color:'#d5a598',weight:Number(b.weight),height:Number(b.height),width:Number(b.width),length:Number(b.length),customizable:!!b.customizable,type:['mug','tumbler','notebook','pen','kit'].includes(b.type)?b.type:'mug',hasVariants,variants};
+   const stock=hasVariants?variants.reduce((s,v)=>s+v.stock,0):int(b.stock,0,2999970);
+   const price=hasVariants?Math.min(...variants.map(v=>v.price)):int(b.price,1);
+   const p={id,name,price,stock,image,category:b.category,description:str(b.description,1500),badge:str(b.badge,40),color:/^#[0-9a-f]{6}$/i.test(b.color)?b.color:'#d5a598',weight:Number(b.weight),height:Number(b.height),width:Number(b.width),length:Number(b.length),customizable:!!b.customizable,type:['mug','tumbler','notebook','pen','kit'].includes(b.type)?b.type:'mug',hasVariants,variants};
    p.quantityPrices=validateQuantityPrices(b.quantityPrices,p.price);
    if([p.weight,p.height,p.width,p.length].some(n=>!Number.isFinite(n)||n<=0||n>1000))return fail('Preencha peso e medidas positivos.');
-   writeProduct(p);return json({product:p});
+   return json({product:writeProduct(p,b.expectedStockRevision,b.returnAllocations)});
   }
   if(path==='admin/templates'&&method==='POST'){
    const b=await req.json(),id=str(b.id,100)||crypto.randomUUID();if(!/^[a-z0-9-]+$/i.test(id))return fail('Identificador inválido.');
